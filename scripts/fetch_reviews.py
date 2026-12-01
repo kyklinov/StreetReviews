@@ -42,6 +42,11 @@ if PROJECT_SLUG:
     OUT_DIR = os.path.join(OUT_DIR, "projects", PROJECT_SLUG)
 OUT_PATH = os.path.join(OUT_DIR, "data.json")
 TAGS_PATH = os.path.join(ROOT, "scripts", "tags.json")
+# Для проекта может быть свой словарь тем: scripts/tags-<slug>.json
+if PROJECT_SLUG:
+    _project_tags = os.path.join(ROOT, "scripts", f"tags-{PROJECT_SLUG}.json")
+    if os.path.exists(_project_tags):
+        TAGS_PATH = _project_tags
 GAMES_PATH = os.path.join(ROOT, "scripts", "games.json")
 REQUEST_PAUSE = float(os.environ.get("REQUEST_PAUSE", "1.5"))  # пауза между запросами, сек
 UA = "Mozilla/5.0 (compatible; carx-reviews-dashboard/1.0)"
