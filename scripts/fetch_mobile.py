@@ -25,13 +25,22 @@ RUSTORE_URL = f"https://www.rustore.ru/catalog/app/{RUSTORE_ID}"
 HUAWEI_URL = "https://appgallery.huawei.com/#/app/C102679135"
 JSON_SCRIPT = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
 
+# Витрины App Store / Google Play, по которым собираем оценки
+REGIONS = {
+    "us": {"hl": "en", "gl": "US"},
+    "gb": {"hl": "en", "gl": "GB"},
+    "jp": {"hl": "ja", "gl": "JP"},
+    "ru": {"hl": "ru", "gl": "RU"},
+    "au": {"hl": "en", "gl": "AU"},
+}
 
-def parse_apple(html, app_id):
+
+def parse_apple(html, app_id, region):
     match = re.search(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', html, re.S)
     if not match:
         raise ValueError("App Store: в HTML нет данных витрины")
     page = json.loads(match[1])["data"][0]
-    if page["intent"]["id"] != app_id or page["intent"]["storefront"] != "us":
+    if page["intent"]["id"] != app_id or page["intent"]["storefront"] != region:
         raise ValueError("App Store: получена другая игра или витрина")
     shelves = page["data"]["shelfMapping"]
     rating = shelves["productRatings"]["items"][0]
@@ -50,7 +59,7 @@ def google_page_data(html, key):
         return []
 
 
-def parse_google(html, app_id):
+def parse_google(html, app_id, region=None):
     for match in JSON_SCRIPT.finditer(html):
         app = json.loads(match[1])
         if isinstance(app, dict) and parse_qs(urlparse(app.get("url", "")).query).get("id") == [app_id]:
@@ -71,7 +80,7 @@ def parse_google(html, app_id):
     return average, total, counts
 
 
-def parse_rustore(html, app_id):
+def parse_rustore(html, app_id, region=None):
     for match in JSON_SCRIPT.finditer(html):
         data = json.loads(match[1])
         for app in data.get("@graph", []):
@@ -84,28 +93,116 @@ def parse_rustore(html, app_id):
     raise ValueError("RuStore: в HTML нет рейтинга приложения")
 
 
-def fetch_html(url, parse, app_id):
+def fetch_html(url, parse, app_id, region=None):
     request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"})
     with urlopen(request, timeout=25) as response:
-        return parse(response.read().decode("utf-8"), app_id)
+        return parse(response.read().decode("utf-8"), app_id, region)
 
 
-def save_snapshot(project, platform, url, rating):
+def make_current(rating):
     average, total, counts = rating
     if not 1 <= average <= 5 or total <= 0:
         raise ValueError("Витрина вернула некорректный рейтинг или счётчик")
     if len(counts) != 5 or not all(isinstance(n, int) and n >= 0 for n in counts) or not sum(counts):
         counts = []
-
     now = datetime.now(TZ)
-    current = {"date": now.date().isoformat(), "avg": round(average, 2), "count": total, "stars": counts}
+    return {"date": now.date().isoformat(), "avg": round(average, 2), "count": total, "stars": counts}
+
+
+def aggregate_entries(entries, mode="sum"):
+    """Сводка по списку снимков (по одному на регион).
+    mode="sum" — у региона свои счётчики (App Store): суммируем, средняя взвешенная.
+    mode="mean" — счётчик глобальный, региональна только оценка (Google Play):
+    берём глобальный счётчик и среднюю арифметическую оценку по регионам."""
+    if not entries:
+        return None
+    if mode == "mean":
+        count = max(e["count"] for e in entries)
+        avg = round(sum(e["avg"] for e in entries) / len(entries), 2)
+        star_parts = [e["stars"] for e in entries if len(e.get("stars") or []) == 5]
+        stars = [round(sum(parts) / len(star_parts)) for parts in zip(*star_parts)] if star_parts else []
+        return avg, count, stars
+    count = sum(e["count"] for e in entries)
+    if not count:
+        return None
+    avg = round(sum(e["avg"] * e["count"] for e in entries) / count, 2)
+    star_parts = [e["stars"] for e in entries if len(e.get("stars") or []) == 5]
+    stars = [sum(parts) for parts in zip(*star_parts)] if star_parts else []
+    return avg, count, stars
+
+
+def save_snapshot(project, platform, url, rating):
+    current = make_current(rating)
+    now = datetime.now(TZ)
     path = OUT_DIR / project / f"{platform}.json"
     history = json.loads(path.read_text(encoding="utf-8"))["history"] if path.exists() else []
     save_json(str(path), {
         "source": url, "generated_at": now.isoformat(timespec="minutes"), "current": current,
         "history": upsert_history(history, current),
     })
-    print(f"{project}/{platform}: {average:.2f}/5, {total} оценок", flush=True)
+    print(f"{project}/{platform}: {current['avg']:.2f}/5, {current['count']} оценок", flush=True)
+
+
+def collect_store(project, platform, url_for, parse, app_id, mode="sum"):
+    """Собирает оценки витрины по всем регионам, пишет файл с regions + сводкой."""
+    path = OUT_DIR / project / f"{platform}.json"
+    region_data = {}
+    if path.exists():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            old = None
+        if isinstance(old, dict):
+            if isinstance(old.get("regions"), dict):
+                region_data = old["regions"]
+            elif old.get("current"):  # миграция старого формата: это были данные витрины US
+                region_data = {"us": {"current": old["current"], "history": old.get("history", [])}}
+
+    failed = False
+    for region, cfg in REGIONS.items():
+        url = url_for(region, cfg)
+        try:
+            current = make_current(fetch_html(url, parse, app_id, region))
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            print(f"::warning::{project}/{platform}/{region}: {error}. Предыдущий снимок региона сохранён.", file=sys.stderr)
+            failed = True
+            continue
+        if mode == "mean":
+            current["count_scope"] = "global"  # Google Play отдаёт глобальный счётчик во всех регионах
+        prev = region_data.get(region, {})
+        region_data[region] = {"current": current, "history": upsert_history(prev.get("history", []), current)}
+        print(f"{project}/{platform}/{region}: {current['avg']:.2f}/5, {current['count']} оценок", flush=True)
+
+    if not region_data:
+        print(f"::warning::{project}/{platform}: нет данных ни по одному региону.", file=sys.stderr)
+        return True
+
+    currents = [r["current"] for r in region_data.values() if r.get("current")]
+    agg = aggregate_entries(currents, mode)
+    current = {"date": max(c["date"] for c in currents), "avg": agg[0], "count": agg[1], "stars": agg[2]}
+    if mode == "mean":
+        current["count_scope"] = "global"
+    by_date = {}
+    for r in region_data.values():
+        for entry in r.get("history", []):
+            by_date.setdefault(entry["date"], []).append(entry)
+    history = []
+    for date in sorted(by_date):
+        h_agg = aggregate_entries(by_date[date], mode)
+        if h_agg:
+            history.append({"date": date, "avg": h_agg[0], "count": h_agg[1], "stars": h_agg[2]})
+
+    now = datetime.now(TZ)
+    save_json(str(path), {
+        "source": url_for("us", REGIONS["us"]),
+        "sources": {region: url_for(region, cfg) for region, cfg in REGIONS.items()},
+        "generated_at": now.isoformat(timespec="minutes"),
+        "regions": region_data,
+        "current": current,
+        "history": history,
+    })
+    print(f"{project}/{platform}: сводка {current['avg']:.2f}/5, {current['count']} оценок", flush=True)
+    return failed
 
 
 def fetch_huawei(page):
@@ -163,21 +260,22 @@ def main():
 
     sources = []
     for project, (slug, apple_id, android_id) in APPS.items():
-        apple_url = f"https://apps.apple.com/us/app/{slug}/id{apple_id}?see-all=reviews&platform=iphone"
-        google_url = f"https://play.google.com/store/apps/details?id={android_id}&hl=en&gl=US"
+        apple_url = lambda region, cfg, s=slug, aid=apple_id: f"https://apps.apple.com/{region}/app/{s}/id{aid}?see-all=reviews&platform=iphone"
+        google_url = lambda region, cfg, aid=android_id: f"https://play.google.com/store/apps/details?id={aid}&hl={cfg['hl']}&gl={cfg['gl']}"
         sources.extend((
-            (project, "ios", apple_url, parse_apple, apple_id),
-            (project, "android", google_url, parse_google, android_id),
+            (project, "ios", apple_url, parse_apple, apple_id, "sum"),
+            (project, "android", google_url, parse_google, android_id, "mean"),
         ))
-    sources.append(("drift-racing-2", "rustore", RUSTORE_URL, parse_rustore, RUSTORE_ID))
 
     failed = False
-    for project, platform, url, parse, app_id in sources:
-        try:
-            save_snapshot(project, platform, url, fetch_html(url, parse, app_id))
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
-            print(f"::warning::{project}/{platform}: {error}. Предыдущий снимок сохранён.", file=sys.stderr)
+    for project, platform, url_for, parse, app_id, mode in sources:
+        if collect_store(project, platform, url_for, parse, app_id, mode):
             failed = True
+    try:
+        save_snapshot("drift-racing-2", "rustore", RUSTORE_URL, fetch_html(RUSTORE_URL, parse_rustore, RUSTORE_ID))
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        print(f"::warning::drift-racing-2/rustore: {error}. Предыдущий снимок сохранён.", file=sys.stderr)
+        failed = True
     return int(failed)
 
 
